@@ -1,6 +1,11 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
 const cors = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type" };
+const model = Deno.env.get("GEMINI_MODEL") ?? "gemini-2.5-flash-lite";
+
+type Finding = { finding_type: string; matched_text: string; confidence: number; is_redacted: boolean };
+
+type GeminiAnalysis = { extractedText?: string; findings?: Array<{ type: string; text: string; confidence?: number }> };
 
 Deno.serve(async (request) => {
   if (request.method === "OPTIONS") return new Response("ok", { headers: cors });
@@ -9,7 +14,7 @@ Deno.serve(async (request) => {
     if (!assetId) throw new Error("assetId is required");
 
     const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
-    const openAiKey = Deno.env.get("OPENAI_API_KEY");
+    const geminiKey = Deno.env.get("GEMINI_API_KEY");
     const { data: asset, error: assetError } = await supabase.from("assets").select("*").eq("id", assetId).single();
     if (assetError || !asset) throw assetError ?? new Error("Asset not found");
 
@@ -17,36 +22,62 @@ Deno.serve(async (request) => {
     if (downloadError || !file) throw downloadError ?? new Error("File could not be downloaded");
 
     let extractedText = "";
-    if (asset.mime_type.startsWith("text/")) extractedText = await file.text();
-    if (openAiKey && (asset.mime_type.startsWith("audio/") || asset.mime_type.startsWith("video/"))) {
-      const form = new FormData();
-      form.append("file", new File([file], asset.name, { type: asset.mime_type }));
-      form.append("model", "whisper-1");
-      const response = await fetch("https://api.openai.com/v1/audio/transcriptions", { method: "POST", headers: { Authorization: `Bearer ${openAiKey}` }, body: form });
-      if (response.ok) extractedText = (await response.json()).text ?? "";
-    }
-    if (openAiKey && asset.mime_type.startsWith("image/")) {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      let binary = "";
-      for (const byte of bytes) binary += String.fromCharCode(byte);
-      const dataUrl = `data:${asset.mime_type};base64,${btoa(binary)}`;
-      const response = await fetch("https://api.openai.com/v1/chat/completions", { method: "POST", headers: { Authorization: `Bearer ${openAiKey}`, "Content-Type": "application/json" }, body: JSON.stringify({ model: "gpt-4o-mini", messages: [{ role: "user", content: [{ type: "text", text: "Extract all visible text and sensitive personal information from this image. Return only the extracted text." }, { type: "image_url", image_url: { url: dataUrl } }] }], max_tokens: 1200 }) });
-      if (response.ok) extractedText = (await response.json()).choices?.[0]?.message?.content ?? "";
+    let findings: Finding[] = [];
+    if (asset.mime_type.startsWith("text/") && !geminiKey) {
+      extractedText = await file.text();
+      findings = detectFindings(extractedText);
+    } else if (geminiKey) {
+      const result = await analyzeWithGemini(file, asset.name, asset.mime_type, geminiKey);
+      extractedText = result.extractedText ?? "";
+      findings = (result.findings ?? []).map((finding) => ({ finding_type: finding.type, matched_text: finding.text, confidence: finding.confidence ?? 0.9, is_redacted: false }));
+      if (!findings.length) findings = detectFindings(extractedText);
+    } else {
+      extractedText = asset.mime_type.startsWith("text/") ? await file.text() : "";
+      findings = detectFindings(extractedText);
     }
 
-    const findings = detectFindings(extractedText);
     await supabase.from("privacy_findings").delete().eq("asset_id", assetId);
     if (findings.length) await supabase.from("privacy_findings").insert(findings.map((finding) => ({ ...finding, asset_id: assetId, owner_id: asset.owner_id })));
     await supabase.from("assets").update({ extracted_text: extractedText || null, findings: findings.length, status: findings.length ? "Review" : "Ready", updated_at: new Date().toISOString() }).eq("id", assetId);
-    await supabase.from("audit_events").insert({ owner_id: asset.owner_id, asset_id: assetId, action: "analysis_complete", metadata: { findings: findings.length } });
+    await supabase.from("audit_events").insert({ owner_id: asset.owner_id, asset_id: assetId, action: "analysis_complete", metadata: { provider: geminiKey ? "gemini" : "built-in-text-detector", findings: findings.length } });
 
-    return new Response(JSON.stringify({ ok: true, findings: findings.length }), { headers: { ...cors, "Content-Type": "application/json" } });
+    return new Response(JSON.stringify({ ok: true, provider: geminiKey ? "gemini" : "built-in-text-detector", findings: findings.length }), { headers: { ...cors, "Content-Type": "application/json" } });
   } catch (error) {
     return new Response(JSON.stringify({ error: error instanceof Error ? error.message : "Analysis failed" }), { status: 500, headers: { ...cors, "Content-Type": "application/json" } });
   }
 });
 
-function detectFindings(text: string) {
+async function analyzeWithGemini(file: Blob, displayName: string, mimeType: string, apiKey: string): Promise<GeminiAnalysis> {
+  const prompt = `Analyze this uploaded asset for a media intelligence workspace. Extract the visible or spoken text. Identify privacy-sensitive findings such as person names, phone numbers, email addresses, locations, account numbers, or other personal information. Return only valid JSON with this exact shape: {"extractedText":"string","findings":[{"type":"Phone number","text":"matched value","confidence":0.95}]}`;
+  const parts: Record<string, unknown>[] = [{ text: prompt }];
+  if (file.size > 10 * 1024 * 1024) {
+    const uploaded = await uploadToGeminiFiles(file, displayName, mimeType, apiKey);
+    parts.push({ fileData: { mimeType, fileUri: uploaded } });
+  } else {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let binary = "";
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    parts.push({ inlineData: { mimeType, data: btoa(binary) } });
+  }
+  const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ contents: [{ role: "user", parts }], generationConfig: { temperature: 0.1, responseMimeType: "application/json" } }) });
+  if (!response.ok) throw new Error(`Gemini analysis failed with HTTP ${response.status}`);
+  const payload = await response.json();
+  const text = payload.candidates?.[0]?.content?.parts?.map((part: { text?: string }) => part.text ?? "").join("") ?? "{}";
+  return JSON.parse(text.replace(/^```json\s*/i, "").replace(/```$/i, "").trim());
+}
+
+async function uploadToGeminiFiles(file: Blob, displayName: string, mimeType: string, apiKey: string): Promise<string> {
+  const start = await fetch(`https://generativelanguage.googleapis.com/upload/v1beta/files?key=${encodeURIComponent(apiKey)}`, { method: "POST", headers: { "X-Goog-Upload-Protocol": "resumable", "X-Goog-Upload-Command": "start", "X-Goog-Upload-Header-Content-Length": String(file.size), "X-Goog-Upload-Header-Content-Type": mimeType, "Content-Type": "application/json" }, body: JSON.stringify({ file: { displayName } }) });
+  if (!start.ok) throw new Error(`Gemini file upload initialization failed with HTTP ${start.status}`);
+  const uploadUrl = start.headers.get("x-goog-upload-url");
+  if (!uploadUrl) throw new Error("Gemini did not return an upload URL");
+  const uploaded = await fetch(uploadUrl, { method: "POST", headers: { "Content-Length": String(file.size), "X-Goog-Upload-Offset": "0", "X-Goog-Upload-Command": "upload, finalize" }, body: file });
+  if (!uploaded.ok) throw new Error(`Gemini file upload failed with HTTP ${uploaded.status}`);
+  const payload = await uploaded.json();
+  return payload.file?.uri;
+}
+
+function detectFindings(text: string): Finding[] {
   const patterns = [
     { finding_type: "Email address", regex: /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi },
     { finding_type: "Phone number", regex: /(?:\+?\d[\d ()-]{7,}\d)/g },
