@@ -1,0 +1,60 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+:root {
+  --radius: 0.65rem;
+  --background: #f7f8f7;
+  --foreground: #142322;
+  --card: #ffffff;
+  --card-foreground: #142322;
+  --popover: #ffffff;
+  --popover-foreground: #142322;
+  --primary: #142322;
+  --primary-foreground: #ffffff;
+  --muted: #eef3f0;
+  --muted-foreground: #71807b;
+  --border: #e1e8e4;
+  --input: #dfe7e3;
+  --ring: #14b8a6;
+}
+
+@layer base {
+  * { @apply border-border outline-ring/50; }
+  html { background: #f7f8f7; }
+  body { @apply bg-background text-foreground; margin: 0; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+  button, input { font-family: inherit; }
+  button:not(:disabled), [role="button"]:not([aria-disabled="true"]), a[href], select:not(:disabled) { cursor: pointer; }
+  ::selection { background: #bdebe3; color: #143d37; }
+}
+
+@keyframes fade-up { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+main > div { animation: fade-up 260ms ease-out both; }
+
+@media (max-width: 640px) {
+  .min-w-\[720px\] { min-width: 650px; }
+}
+
+.safe-sidebar { transform: translateX(0); }
+@media (max-width: 1023px) { .safe-sidebar { transform: translateX(-100%); } .safe-sidebar.safe-open { transform: translateX(0); } }
