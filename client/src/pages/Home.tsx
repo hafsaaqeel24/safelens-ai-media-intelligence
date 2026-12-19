@@ -145,9 +145,15 @@ export default function Home() {
     const type = selectedFile.type.startsWith("video") ? "Video" : selectedFile.type.startsWith("audio") ? "Audio" : selectedFile.type.startsWith("image") ? "Image" : "Document";
     const insert = await supabase.from("assets").insert({ owner_id: ownerId, name: selectedFile.name, file_type: type, mime_type: selectedFile.type || "application/octet-stream", byte_size: selectedFile.size, storage_path: storagePath, status: "Processing", description: "Uploaded to SafeLens for analysis." }).select().single();
     if (insert.error) { toast.error(insert.error.message); return; }
-    await supabase.from("audit_events").insert({ owner_id: ownerId, asset_id: insert.data.id, action: "upload", metadata: { name: selectedFile.name } });
-    void supabase.functions.invoke("analyze-asset", { body: { assetId: insert.data.id } });
-    setUploaded(true); await loadLiveAssets(ownerId); toast.success("Asset uploaded and queued for analysis"); setTimeout(() => setShowUpload(false), 900);
+    const audit = await supabase.from("audit_events").insert({ owner_id: ownerId, asset_id: insert.data.id, action: "upload", metadata: { name: selectedFile.name } });
+    if (audit.error) toast.warning(`Asset uploaded, but audit logging failed: ${audit.error.message}`);
+    const analysis = await supabase.functions.invoke("analyze-asset", { body: { assetId: insert.data.id } });
+    if (analysis.error) {
+      toast.error(`Analysis failed: ${analysis.error.message}`);
+    } else {
+      toast.success("Asset analyzed successfully");
+    }
+    setUploaded(true); await loadLiveAssets(ownerId); setTimeout(() => setShowUpload(false), 900);
   };
 
   return (
