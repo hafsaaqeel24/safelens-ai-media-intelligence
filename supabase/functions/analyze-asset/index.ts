@@ -13,7 +13,9 @@ Deno.serve(async (request) => {
     const { assetId } = await request.json();
     if (!assetId) throw new Error("assetId is required");
 
-    const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
+    const adminKey = Deno.env.get("SAFELENS_ADMIN_KEY");
+    if (!adminKey) throw new Error("SAFELENS_ADMIN_KEY secret is not configured");
+    const supabase = createClient(Deno.env.get("SUPABASE_URL")!, adminKey);
     const geminiKey = Deno.env.get("GEMINI_API_KEY");
     const { data: asset, error: assetError } = await supabase.from("assets").select("*").eq("id", assetId).single();
     if (assetError || !asset) throw assetError ?? new Error("Asset not found");
